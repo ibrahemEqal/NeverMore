@@ -12,6 +12,11 @@ async function api(path, options = {}) {
 }
 async function status() {
   const data = await (await api('/status')).json();
+  const choices = data.models || [];
+  $('model').replaceChildren(...choices.map(name => new Option(name,name)));
+  if(choices.includes(localStorage.getItem('nm-model'))) $('model').value=localStorage.getItem('nm-model');
+  if(choices.length) { data.installed=true; data.model=$('model').value; }
+  $('model').onchange=()=>{localStorage.setItem('nm-model',$('model').value); $('status').textContent='● '+$('model').value;};
   $('status').textContent = data.online && data.installed ? '● ' + data.model : data.online ? 'Model not installed' : 'Ollama offline';
   $('status').classList.toggle('offline', !data.online || !data.installed);
 }
@@ -68,11 +73,11 @@ $('composer').onsubmit=async e=>{
     $('prompt').value=''; clearFile();
     message('user',prompt+(doc?'\n[Text document attached]':''));
     const output=message('assistant','');
-    const response=await api('/conversations/'+active+'/chat',{method:'POST',body:JSON.stringify({message:prompt,attachment:doc})});
-    const reader=response.body.getReader(), decoder=new TextDecoder();let buffer='',done=false;
-    function handle(line){if(!line.trim())return;const event=JSON.parse(line);if(event.error)throw new Error(event.error);if(event.delta){output.textContent+=event.delta;$('chat').scrollTop=$('chat').scrollHeight;}if(event.done)done=true;}
+    const response=await api('/conversations/'+active+'/chat',{method:'POST',body:JSON.stringify({message:prompt,attachment:doc,model:$('model').value,deep:$('deep').checked})});
+    const reader=response.body.getReader(), decoder=new TextDecoder();let buffer='',done=false,truncated=false;
+    function handle(line){if(!line.trim())return;const event=JSON.parse(line);if(event.error)throw new Error(event.error);if(event.delta){output.textContent+=event.delta;$('chat').scrollTop=$('chat').scrollHeight;}if(event.done){done=true;truncated=event.truncated;}}
     try{while(true){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});const rows=buffer.split('\n');buffer=rows.pop();rows.forEach(handle);}buffer+=decoder.decode();if(buffer)handle(buffer);if(!done)throw new Error('Incomplete response.');}finally{await reader.cancel().catch(()=>{});}
-    $('hint').textContent='';await refresh();
+    $('hint').textContent=truncated?'Output limit reached. Ask to continue.':'';await refresh();
   }catch(err){showError(err);$('prompt').value=prompt;if(doc){attachment=doc;$('attached').hidden=false;$('attached').textContent='Text attachment retained for retry';} if(active){const saved=await api('/conversations/'+active).then(r=>r.json()).catch(()=>null);if(saved){$('chat').replaceChildren();saved.forEach(m=>message(m.role,m.content));}}}
   finally{busy=false;$('send').disabled=false;}
 };

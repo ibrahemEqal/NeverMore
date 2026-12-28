@@ -27,6 +27,7 @@ class FakeClient:
         pass
     def stream(self, *args, **kwargs):
         assert kwargs['json']['stream'] is True
+        assert kwargs['json']['model'] == 'qwen3:14b' and kwargs['json']['think'] is True
         assert 'test memory' in kwargs['json']['messages'][0]['content']
         return FakeResponse()
 
@@ -55,7 +56,7 @@ class TestApp(unittest.TestCase):
         key = self.client.post('/api/conversations', headers=self.headers).json()['id']
         path = '/api/conversations/' + key
         with patch('app.httpx.AsyncClient', FakeClient):
-            response = self.client.post(path + '/chat', headers=self.headers, json={'message': 'Hello', 'attachment': 'sample document'})
+            response = self.client.post(path + '/chat', headers=self.headers, json={'model':'qwen3:14b', 'deep':True, 'message': 'Hello', 'attachment': 'sample document'})
         events = [json.loads(line) for line in response.text.splitlines()]
         self.assertTrue(events[-1]['done'])
         messages = self.client.get(path, headers=self.headers).json()

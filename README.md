@@ -50,3 +50,11 @@ python -m unittest discover -s tests -v
 ```
 
 Tests use a simulated Ollama response; real inference needs the installed model on your computer.
+
+## Model and reasoning controls
+
+For more demanding tasks, run `ollama pull qwen3:14b`, reload the page and enable **Deep**. Use `ollama pull qwen3:8b` for a lighter option. No model is downloaded by this app. On first use the picker prefers installed Qwen3 14B, 8B, 4B, then 1.7B, followed by the configured local model. Manual selections persist in this browser. Use a recent Ollama with thinking support.
+
+Deep requests thinking on the listed Qwen3 tags and raises context/output limits from 8192/2048 to 16384/6144 tokens. It can use considerably more memory and CPU. For custom models only budget and instructions change. If the prompt is too large, Ollama can truncate it.
+
+For each question the app considers up to 120 messages from the current conversation, including up to eight recent messages and three older keyword matches. Long messages and attachments use selected excerpts, so details can be missed, particularly for whole-document summaries. Full originals remain in SQLite after a successful response. This is lexical matching, not semantic search. No network tools or automatic access to local files are added.
