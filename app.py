@@ -1,5 +1,6 @@
 import asyncio
 from context_engine import context, MODELS
+from cloud_engine import CLOUD_MODELS, CloudError, cloud_payload, configured, stream_cloud
 import hmac
 import json
 import os
@@ -73,6 +74,7 @@ def auth(authorization: str = Header(default='')):
 
 class Chat(BaseModel):
     deep: bool = False
+    cloud_ack: bool = False
     model: str = Field(default='', max_length=120)
     message: str = Field(min_length=1, max_length=16000)
     attachment: str = Field(default='', max_length=20000)
@@ -90,15 +92,16 @@ def index():
 
 @app.get('/api/status', dependencies=[Depends(auth)])
 async def status():
+    cloud = [{'id': key, 'label': value} for key, value in CLOUD_MODELS.items()] if configured() else []
     try:
         async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
             response = await client.get(f'{OLLAMA}/api/tags')
             response.raise_for_status()
             models = [m.get('name', '') for m in response.json().get('models', [])]
         available = [name for name in dict.fromkeys((*MODELS, MODEL)) if name in models or name + ':latest' in models]
-        return {'models': available, 'model': MODEL, 'online': True, 'installed': MODEL in models or f'{MODEL}:latest' in models}
+        return {'cloud_models': cloud, 'models': available, 'model': MODEL, 'online': True, 'installed': MODEL in models or f'{MODEL}:latest' in models}
     except (httpx.HTTPError, ValueError):
-        return {'model': MODEL, 'online': False, 'installed': False}
+        return {'cloud_models': cloud, 'models': [], 'model': MODEL, 'online': False, 'installed': False}
 
 
 @app.get('/api/conversations', dependencies=[Depends(auth)])
@@ -151,8 +154,14 @@ async def chat(key: str, body: Chat):
             raise HTTPException(404, 'Conversation not found')
 
     model = body.model or MODEL
-    if model not in (*MODELS, MODEL) or 'cloud' in model.lower():
-        raise HTTPException(400, 'Choose a configured local model')
+    cloud = model in CLOUD_MODELS
+    if cloud:
+        if not configured():
+            raise HTTPException(503, 'OpenAI API key is not configured on the server.')
+        if not body.cloud_ack:
+            raise HTTPException(400, 'Confirm cloud processing and API usage before sending.')
+    elif model not in (*MODELS, MODEL) or 'cloud' in model.lower() or model.startswith('openai:'):
+        raise HTTPException(400, 'Choose a configured model')
     async def generate():
         async with lock:
             with db() as con:
@@ -177,32 +186,50 @@ async def chat(key: str, body: Chat):
                 payload['think'] = body.deep
             pieces = []
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5), trust_env=False) as client:
-                    async with client.stream('POST', f'{OLLAMA}/api/chat', json=payload) as response:
-                        response.raise_for_status()
-                        done = False
-                        async for line in response.aiter_lines():
-                            if not line:
-                                continue
-                            item = json.loads(line)
-                            if item.get('error'):
-                                raise ValueError('Model error')
-                            token = item.get('message', {}).get('content', '')
-                            if token:
-                                pieces.append(token)
-                                yield json.dumps({'delta': token}, ensure_ascii=False) + '\n'
-                            if item.get('done'):
-                                done = True
-                                break
-                        if not done or not pieces:
-                            raise ValueError('Incomplete model response')
+                truncated = False
+                usage = None
+                if cloud:
+                    done = False
+                    async for event in stream_cloud(cloud_payload(model, recent, body.message, body.attachment, pref, body.deep)):
+                        if event.get('delta'):
+                            pieces.append(event['delta'])
+                            yield json.dumps({'delta': event['delta']}, ensure_ascii=False) + '\n'
+                        if event.get('done'):
+                            done = True
+                            truncated = event.get('truncated', False)
+                            usage = event.get('usage')
+                    if not done or not pieces:
+                        raise CloudError('OpenAI did not return a complete text response. Try a shorter or less demanding request.')
+                else:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5), trust_env=False) as client:
+                        async with client.stream('POST', f'{OLLAMA}/api/chat', json=payload) as response:
+                            response.raise_for_status()
+                            done = False
+                            async for line in response.aiter_lines():
+                                if not line:
+                                    continue
+                                item = json.loads(line)
+                                if item.get('error'):
+                                    raise ValueError('Model error')
+                                token = item.get('message', {}).get('content', '')
+                                if token:
+                                    pieces.append(token)
+                                    yield json.dumps({'delta': token}, ensure_ascii=False) + '\n'
+                                if item.get('done'):
+                                    done = True
+                                    break
+                            if not done or not pieces:
+                                raise ValueError('Incomplete model response')
+                    truncated = item.get('done_reason') == 'length'
                 with db() as con:
                     timestamp = now()
                     con.execute('INSERT INTO messages (conversation_id, role, content, created) VALUES (?, ?, ?, ?)', (key, 'user', content, timestamp))
                     con.execute('INSERT INTO messages (conversation_id, role, content, created) VALUES (?, ?, ?, ?)', (key, 'assistant', ''.join(pieces), timestamp))
                     con.execute("UPDATE conversations SET updated=?, title=CASE WHEN title='New conversation' THEN ? ELSE title END WHERE id=?", (timestamp, body.message.strip()[:55], key))
-                yield json.dumps({'done': True, 'truncated': item.get('done_reason') == 'length', 'model': model}) + '\n'
+                yield json.dumps({'done': True, 'truncated': truncated, 'model': model, 'usage': usage}) + '\n'
+            except CloudError as exc:
+                yield json.dumps({'error': str(exc)}) + '\n'
             except (httpx.HTTPError, ValueError, sqlite3.Error):
-                yield json.dumps({'error': 'Could not complete the response. Check Ollama, model installation, and available memory.'}) + '\n'
+                yield json.dumps({'error': 'Could not complete the cloud response.' if cloud else 'Could not complete the response. Check Ollama, model installation, and available memory.'}) + '\n'
 
     return StreamingResponse(generate(), media_type='application/x-ndjson')
